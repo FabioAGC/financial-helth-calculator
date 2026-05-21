@@ -1,0 +1,137 @@
+version: '3.9'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: fhc-postgres
+    environment:
+      POSTGRES_USER: ${DB_USER:-financialuser}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-securepwd123}
+      POSTGRES_DB: ${DB_NAME:-financial_health}
+    ports:
+      - "${DB_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-financialuser}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - fhc-network
+
+  # Redis Cache Service
+  redis:
+    image: redis:7-alpine
+    container_name: fhc-redis
+    command: redis-server --appendonly yes
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - fhc-network
+
+  # MailHog for Email Testing
+  mailhog:
+    image: mailhog/mailhog:latest
+    container_name: fhc-mailhog
+    ports:
+      - "${MAILHOG_SMTP_PORT:-1025}:1025"
+      - "${MAILHOG_UI_PORT:-8025}:8025"
+    environment:
+      MH_HOSTNAME: mailhog.local
+    networks:
+      - fhc-network
+
+  # Backend Application (Built from local Dockerfile)
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fhc-backend
+    environment:
+      DATABASE_URL: postgresql://${DB_USER:-financialuser}:${DB_PASSWORD:-securepwd123}@postgres:5432/${DB_NAME:-financial_health}
+      REDIS_URL: redis://redis:6379
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DEBUG: ${DEBUG:-false}
+      JWT_SECRET: ${JWT_SECRET:-your-secret-key-change-in-production}
+      SMTP_SERVER: mailhog
+      SMTP_PORT: 1025
+      SENDER_EMAIL: ${SENDER_EMAIL:-noreply@financial-health.local}
+      RECIPIENT_EMAIL: ${RECIPIENT_EMAIL:-admin@financial-health.local}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - ./server:/app/server
+      - ./client/dist:/app/client/dist
+      - backend_logs:/app/logs
+      - artifacts:/app/artifacts
+      - reports:/app/reports
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailhog:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/docs"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    networks:
+      - fhc-network
+    command: >
+      sh -c "
+        echo 'Waiting for PostgreSQL...' &&
+        sleep 5 &&
+        python -m uvicorn server.main:app --host 0.0.0.0 --port 8000
+      "
+
+  # Nginx Web Server (Frontend + Reverse Proxy)
+  nginx:
+    image: nginx:alpine
+    container_name: fhc-nginx
+    ports:
+      - "${NGINX_PORT:-80}:80"
+      - "${NGINX_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./client/dist:/usr/share/nginx/html:ro
+      - ./scripts/nginx.conf:/etc/nginx/nginx.conf:ro
+      - nginx_logs:/var/log/nginx
+    depends_on:
+      - backend
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - fhc-network
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  backend_logs:
+    driver: local
+  nginx_logs:
+    driver: local
+  artifacts:
+    driver: local
+  reports:
+    driver: local
+
+networks:
+  fhc-network:
+    driver: bridge
